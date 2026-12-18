@@ -21,6 +21,10 @@ python GUI\smart_traffic_jogja.py
 
 The launcher lets each approach (Utara, Timur, Selatan, Barat) use a CCTV Jogja stream, webcam, local video, built-in source, or no source. For the current emergency-audio scenario, select one local video containing an audio track and assign it to the intended approach.
 
+## Godot virtual cameras
+
+Run `python GUI/smart_traffic_jogja.py --godot` with a running Godot camera scene to process four synchronized views. The [ARGUS setup guide](Godot/README.md) covers the bridge, video-only dependencies, noise levels and CSV fields for synthetic samples.
+
 ## System overview
 
 - **Vision:** YOLO26n 100-epoch checkpoint, eight classes, default confidence 0.15, NMS IoU 0.60, 640 inference size, five-frame median count smoothing.

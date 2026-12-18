@@ -26,7 +26,11 @@ from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
+if __package__:
+    from . import godot_camera
+else:
+    import godot_camera
 
 # ===============================================================
 # KONFIGURASI SISTEM
@@ -396,6 +400,19 @@ class DetektorKamera(threading.Thread):
         # Nomor generasi mencegah hasil inferensi dari sumber lama ditampilkan
         # setelah pengguna menukar sumber pada suatu lajur.
         self.source_generation = {l: 0 for l in DAFTAR_LAJUR}
+        self.godot = godot_camera.GodotCamera() if SUMBER_KAMERA == godot_camera.sources() else None
+        self.godot_meta = {}
+
+    def _reset_godot(self):
+        self.godot.close()
+        with self.lock:
+            self.godot_meta = {}
+            for lane in DAFTAR_LAJUR:
+                self._riwayat[lane].clear()
+                self.frames[lane] = None
+                self.jumlah[lane] = dict.fromkeys(BOBOT_KENDARAAN, 0)
+                self.confidence_visual_darurat[lane] = 0.0
+                self.kelas_visual_darurat[lane] = ""
 
     def minta_perbarui_sumber(self, lajur_lajur):
         """Invalidasi frame lama lalu jadwalkan pembukaan ulang pada thread pemilik capture."""
@@ -468,24 +485,47 @@ class DetektorKamera(threading.Thread):
 
     def run(self):
         try:
-            from ultralytics import YOLO
-            model = YOLO(MODEL_PATH)
-            validasi_model_kendaraan(model)
-            self._buka_sumber()
-        except Exception as e:
-            self.error = repr(e)
+            self._detect()
+        except Exception as exc:
+            self.error = repr(exc)
             self.siap = True
-            return
+        finally:
+            if self.godot:
+                self._reset_godot()
+            for cap in list(self.caps.values()):
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            self.caps.clear()
+
+    def _detect(self):
+        from ultralytics import YOLO
+        model = YOLO(MODEL_PATH)
+        validasi_model_kendaraan(model)
+        if not self.godot:
+            self._buka_sumber()
         self.siap = True
 
         w, h = UKURAN_FRAME
         waktu_debug_terakhir = 0.0
         while self.running:
             self._proses_perbarui_sumber()
-            if not self.caps:
+            imgs = {}
+            if self.godot:
+                try:
+                    imgs, reset = self.godot.read()
+                except (OSError, ValueError, cv2.error):
+                    self._reset_godot()
+                    time.sleep(0.45)
+                    continue
+                if reset:
+                    for history in self._riwayat.values():
+                        history.clear()
+                h, w = imgs[DAFTAR_LAJUR[0]].shape[:2]
+            elif not self.caps:
                 time.sleep(0.1)
                 continue
-            imgs = {}
             with self.lock:
                 generation_snapshot = dict(self.source_generation)
             for lajur, cap in list(self.caps.items()):
@@ -566,7 +606,9 @@ class DetektorKamera(threading.Thread):
                     )
                 waktu_debug_terakhir = waktu_sekarang
 
+            batch, laporan = {}, {}
             for lajur, res in zip(daftar, hasil):
+                kotak = []
                 # Abaikan hasil yang dihitung dari frame sebelum pergantian sumber.
                 with self.lock:
                     if generation_snapshot.get(lajur) != self.source_generation[lajur]:
@@ -586,6 +628,9 @@ class DetektorKamera(threading.Thread):
                     cv2.rectangle(img, (int(x1), int(y1)), (int(x2), int(y2)), warna, 2)
                     if dalam:
                         hitung[jenis] += 1
+                        if self.godot and len(kotak) < 100:
+                            kotak.append([round(x1), round(y1), round(x2), round(y2),
+                                          jenis, round(confidence_box, 3)])
                         if jenis in KELAS_VISUAL_DARURAT and confidence_box > confidence_darurat:
                             confidence_darurat = confidence_box
                             kelas_darurat = jenis
@@ -601,27 +646,40 @@ class DetektorKamera(threading.Thread):
                 cv2.putText(img, f"{lajur}  {teks}", (10, 28),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
 
-                with self.lock:
-                    self.jumlah[lajur] = median
-                    self.confidence_visual_darurat[lajur] = confidence_darurat
-                    self.kelas_visual_darurat[lajur] = kelas_darurat
-                    self.frames[lajur] = img
+                batch[lajur] = (median, confidence_darurat, kelas_darurat, img)
+                if self.godot:
+                    laporan[lajur] = {
+                        "boxes": kotak, "count": sum(median.values()),
+                        "pcu": round(sum(n * BOBOT_KENDARAAN[k] for k, n in median.items()), 2),
+                    }
 
-        # VideoCapture dilepas oleh thread pemiliknya setelah loop selesai,
-        # bukan dari thread GUI ketika cap.read() mungkin masih berjalan.
-        for cap in list(self.caps.values()):
-            try:
-                cap.release()
-            except Exception:
-                pass
-        self.caps.clear()
+            if self.godot:
+                try:
+                    plan = TrafficGUI.alokasi_dari_bobot({l: laporan[l]["pcu"] for l in DAFTAR_LAJUR})
+                    for lane in DAFTAR_LAJUR:
+                        laporan[lane]["green"] = plan[lane]
+                    self.godot.report(laporan)
+                except OSError:
+                    self._reset_godot()
+                    continue
+            with self.lock:
+                if self.godot:
+                    self.godot_meta = dict(self.godot.metadata)
+                for lane, (counts, conf, cls, frame) in batch.items():
+                    if generation_snapshot[lane] == self.source_generation[lane]:
+                        self.jumlah[lane] = counts
+                        self.confidence_visual_darurat[lane] = conf
+                        self.kelas_visual_darurat[lane] = cls
+                        self.frames[lane] = frame
 
-    def ambil(self):
+    def ambil(self, include_meta=False):
         with self.lock:
             jumlah = {l: dict(v) for l, v in self.jumlah.items()}
             frames = {l: (None if f is None else f.copy()) for l, f in self.frames.items()}
             confidence = dict(self.confidence_visual_darurat)
             kelas = dict(self.kelas_visual_darurat)
+            if include_meta:
+                return jumlah, frames, confidence, kelas, dict(self.godot_meta)
         return jumlah, frames, confidence, kelas
 
     def stop(self):
@@ -714,8 +772,20 @@ class TrafficGUI(ctk.CTk):
         super().__init__()
 
         # Setup Window Utama Aplikasi
-        self.title("Smart Traffic Control System - YOLO26n + Audio Sirene (Simulasi)")
-        self.geometry("1450x850")
+        self.godot_mode = SUMBER_KAMERA == godot_camera.sources()
+        self.godot_meta = {}
+        if self.godot_mode:
+            self.title("Lampiu  |  ARGUS · Simpang Mirota  |  CCTV virtual")
+            # Pertahankan rasio kamera dan muat keempat panel di layar laptop.
+            dpi = ctk.ScalingTracker.get_window_scaling(self)
+            scale = min(1.0, self.winfo_screenwidth() / (1480 * dpi),
+                        (self.winfo_screenheight() - 100) / (920 * dpi))
+            ctk.set_widget_scaling(scale)
+            ctk.set_window_scaling(scale)
+            self.geometry("1460x920+0+0")
+        else:
+            self.title("Smart Traffic Control System - YOLO26n + Audio Sirene (Simulasi)")
+            self.geometry("1450x850")
         ctk.set_appearance_mode("Dark")
         ctk.set_default_color_theme("blue")
         # --- STATE ENGINE SIMULASI INTERNAL ---
@@ -901,6 +971,15 @@ class TrafficGUI(ctk.CTk):
         self.slider_iou.set(IOU)
         self.slider_iou.pack(fill="x", padx=10, pady=(0, 7))
 
+        if self.godot_mode:
+            bingkai_mode.pack_forget()
+            self.lbl_godot_mode = ctk.CTkLabel(panel_kiri, text="Menunggu fase Godot",
+                                               font=("Arial", 14, "bold"), text_color="#9ef2cb")
+            self.lbl_godot_mode.pack(pady=(15, 3))
+            ctk.CTkLabel(panel_kiri, text="Kontrol simulasi di Godot\nA   Mode     P   Jeda     X   Kecepatan",
+                         font=("Arial", 12), justify="center").pack(pady=8)
+            return
+
         # Tombol Aksi Kendali
         self.btn_mulai = ctk.CTkButton(panel_kiri, text="Mulai Simulasi", fg_color="#27ae60", hover_color="#1e8449", command=self.action_mulai_simulasi)
         self.btn_mulai.pack(fill="x", padx=15, pady=5)
@@ -922,8 +1001,7 @@ class TrafficGUI(ctk.CTk):
         IOU = round(float(nilai), 2)
         if hasattr(self, "lbl_iou"):            self.lbl_iou.configure(text=f"NMS IoU: {IOU:.2f}")
 
-    def bangun_grid_simulasi_kanan(self):
-        """Membangun penempatan layout grid 4 kamera dan grafik suara."""
+    def _bangun_audio(self):
         # --- KOLOM 1: SKOR AUDIO DARURAT & AREA GRAFIK ---
         f_suara1 = ctk.CTkFrame(self, fg_color=HEX_DARK_BG, border_width=1)
         f_suara1.grid(row=0, column=1, sticky="nsew", padx=4, pady=4)
@@ -942,9 +1020,6 @@ class TrafficGUI(ctk.CTk):
 
         # Nilai dimulai sebagai None. Persentase baru muncul setelah modul audio
         # mengirim hasil agar GUI tidak menampilkan angka confidence palsu.
-        self.audio_emergency_scores = {l: None for l in DAFTAR_LAJUR}
-        self.audio_score_method_by_lane = {l: "unavailable" for l in DAFTAR_LAJUR}
-        self.audio_confidence_widgets = {}
         for lajur in DAFTAR_LAJUR:
             baris = ctk.CTkFrame(f_suara1, fg_color="transparent")
             baris.pack(fill="x", padx=10, pady=3)
@@ -988,9 +1063,6 @@ class TrafficGUI(ctk.CTk):
         self.lbl_status_audio.pack(pady=(2, 4))
 
         # Audio berasal dari soundtrack video lokal yang dipilih pada salah satu lajur.
-        self.video_file_path = None
-        self.audio_playback_thread = None
-        self.audio_playback_stop = threading.Event()
         self.lbl_file_audio = ctk.CTkLabel(
             f_suara1, text="Video lokal belum dipilih", font=("Arial", 9),
             text_color="#aab7c4", wraplength=280
@@ -1004,6 +1076,66 @@ class TrafficGUI(ctk.CTk):
 
         # Kontrol video lokal ditempatkan di sela panel data penelitian dan audio.
         self.bangun_kontrol_video(panel_row=1, panel_col=1)
+
+    def _bangun_godot(self):
+        panel = ctk.CTkFrame(self, fg_color="#132635", border_width=1, border_color="#355566")
+        panel.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=4, pady=4)
+        mint = "#9ef2cb"
+        ctk.CTkLabel(panel, text="ARGUS    /    SIMPANG MIROTA", text_color=mint,
+                     font=("Arial", 14, "bold")).pack(pady=(17, 3))
+        self.lbl_stream = ctk.CTkLabel(panel, text="Memuat YOLO…", wraplength=310,
+                                      font=("Arial", 13, "bold"))
+        self.lbl_stream.pack(pady=5)
+        ctk.CTkLabel(panel, text="4 CCTV virtual    ·    640 × 360    ·    Tanpa audio",
+                     font=("Arial", 12), text_color="#b8cbd9").pack()
+        self.lbl_counts = {}
+        for lane in DAFTAR_LAJUR:
+            row = ctk.CTkFrame(panel, fg_color="#203d4d", height=32)
+            row.pack(fill="x", padx=18, pady=3)
+            ctk.CTkLabel(row, text=lane, font=("Arial", 13)).pack(side="left", padx=12, pady=3)
+            label = ctk.CTkLabel(row, text="—", font=("Arial", 13, "bold"), text_color=mint)
+            label.pack(side="right", padx=12)
+            self.lbl_counts[lane] = label
+        ctk.CTkLabel(panel, text="Estimasi YOLO  ·  Median per kelas hingga 5 frame",
+                     font=("Arial", 11), text_color="#b8cbd9").pack(pady=(2, 10))
+        ctk.CTkLabel(panel, text="Di Godot    3–6   CCTV     N   Noise     B   Kotak",
+                     font=("Arial", 12, "bold")).pack()
+
+    def _status_godot(self, jumlah):
+        meta = self.godot_meta
+        signal = meta.get("signal", {})
+        self.simulasi_aktif = bool(signal)
+        self.lajur_aktif = signal.get("arm", "-")
+        self.fase_saat_ini = signal.get("phase", "ALL_RED")
+        self.hitung_mundur = signal.get("left", 0)
+        self.var_mode.set(signal.get("mode", "-"))
+        mode = {"fixed": "Tetap", "lampiu": "Adaptif Lampiu", "fallback": "Tetap (cadangan)"}
+        text = mode.get(self.var_mode.get(), "Menunggu fase Godot")
+        if signal.get("paused"):
+            text += "   ·   Jeda"
+        self.lbl_godot_mode.configure(text=text)
+        self.sinkronisasi_tampilan_ui()
+        if meta:
+            level = ("mati", "ringan", "sedang", "kuat")[meta["noise"]]
+            self.lbl_stream.configure(text=f"Frame {meta['frame']}   ·   Noise {level}")
+        else:
+            self.lbl_stream.configure(text="Menunggu koneksi Godot…")
+        for lane, label in self.lbl_counts.items():
+            n = sum(jumlah[lane].values())
+            pcu = sum(jumlah[lane][k] * w for k, w in BOBOT_KENDARAAN.items())
+            label.configure(text=f"{n} kendaraan    /    {pcu:.2f} PCU" if meta else "—")
+
+    def bangun_grid_simulasi_kanan(self):
+        self.audio_emergency_scores = {l: None for l in DAFTAR_LAJUR}
+        self.audio_score_method_by_lane = {l: "unavailable" for l in DAFTAR_LAJUR}
+        self.audio_confidence_widgets = {}
+        self.video_file_path = None
+        self.audio_playback_thread = None
+        self.audio_playback_stop = threading.Event()
+        if self.godot_mode:
+            self._bangun_godot()
+        else:
+            self._bangun_audio()
 
         # --- KOLOM 2 & 3: BLOK MONITOR KAMERA & DATA INPUT LAJUR ---
         self.kumpulan_panel = {}
@@ -1029,6 +1161,8 @@ class TrafficGUI(ctk.CTk):
         self.kumpulan_panel["Barat"].grid(row=3, column=3, sticky="nsew", padx=4, pady=4)
 
         # Pasang Tombol Paksa Manual di bagian bawah tiap-tiap blok data lajur
+        if self.godot_mode:
+            return
         for lajur in DAFTAR_LAJUR:
             btn_paksa = ctk.CTkButton(
                 self.kumpulan_panel[lajur],
@@ -1175,11 +1309,12 @@ class TrafficGUI(ctk.CTk):
     def buat_box_kamera_simulasi(self, row, col, nomor, nama):
         f = ctk.CTkFrame(self, fg_color="#242424", border_width=2, border_color="#555555")
         f.grid(row=row, column=col, sticky="nsew", padx=4, pady=4)
-        placeholder = Image.new("RGB", UKURAN_TAMPIL, (28, 28, 28))
+        size = (336, 189) if self.godot_mode else UKURAN_TAMPIL
+        placeholder = Image.new("RGB", size, (28, 28, 28))
         image_widget = ctk.CTkImage(
             light_image=placeholder,
             dark_image=placeholder,
-            size=UKURAN_TAMPIL,
+            size=size,
         )
         lbl = ctk.CTkLabel(
             f,
@@ -1316,7 +1451,9 @@ class TrafficGUI(ctk.CTk):
 
     def capture_research_sample(self):
         """Ambil snapshot setiap detik untuk setiap lajur saat perekaman aktif."""
-        if self.research_recording and hasattr(self, "kumpulan_panel"):
+        godot_mode = self.godot_mode
+        if (self.research_recording and hasattr(self, "kumpulan_panel")
+                and (not godot_mode or self.godot_meta)):
             now = datetime.now().astimezone()
             stamp = now.isoformat(timespec="seconds")
             for lajur in DAFTAR_LAJUR:
@@ -1332,7 +1469,7 @@ class TrafficGUI(ctk.CTk):
                 audio_score = self.audio_emergency_scores.get(lajur)
                 visual_class = ""
                 if self.detektor is not None:
-                    visual_class = getattr(self.detektor, "kelas_visual_darurat", {}).get(lajur, "")
+                    visual_class = self.kelas_visual_darurat.get(lajur, "")
                 visual_pass = visual_confidence > AMBANG_VISUAL_DARURAT
                 audio_pass = audio_score is not None and float(audio_score) > AMBANG_AUDIO_DARURAT
                 and_confirmed = bool(visual_pass and audio_pass)
@@ -1359,10 +1496,11 @@ class TrafficGUI(ctk.CTk):
                     decision_reason = "AUDIO_NOT_PASS"
 
                 total = sum(counts.values())
-                # Skor yang dicatat adalah snapshot saat alokasi siklus dibuat,
-                # bukan hasil hitung ulang dari jumlah kendaraan live.
+                # Di Godot nilai ini adalah estimasi PCU frame yang ditampilkan.
+                # Mode biasa tetap memakai snapshot alokasi siklus GUI.
                 weighted_score = round(
-                    float(self.skor_pcu_siklus.get(lajur, 0.0)), 3
+                    sum(n * BOBOT_KENDARAAN[k] for k, n in counts.items())
+                    if godot_mode else float(self.skor_pcu_siklus.get(lajur, 0.0)), 3
                 )
                 phase = (
                     self.fase_saat_ini
@@ -1375,9 +1513,15 @@ class TrafficGUI(ctk.CTk):
                     "time": now.strftime("%H:%M:%S"),
                     "lane": lajur,
                     "data_source": (
+                        "godot" if godot_mode else
                         "kamera" if self.detektor is not None and lajur in self.detektor.caps
                         else "manual"
                     ),
+                    "godot_frame": self.godot_meta.get("frame", ""),
+                    "godot_noise": self.godot_meta.get("noise", ""),
+                    "godot_revision": self.godot_meta.get("revision", ""),
+                    "godot_seconds": self.godot_meta.get("signal", {}).get("time", ""),
+                    "godot_paused": self.godot_meta.get("signal", {}).get("paused", ""),
                     **counts,
                     "total_vehicles": total,
                     "weighted_score": weighted_score,
@@ -1458,6 +1602,8 @@ class TrafficGUI(ctk.CTk):
         # DictWriter menulis nilai kosong hanya jika sebuah kolom memang tidak ada di record.
         fields = [
             "timestamp", "recording_session_id", "time", "lane", "data_source", *BOBOT_KENDARAAN.keys(),
+            "godot_frame", "godot_noise", "godot_revision",
+            "godot_seconds", "godot_paused",
             "model_file", "yolo_conf_threshold", "yolo_iou_threshold",
             "inference_image_size", "roi_enabled", "sample_interval_ms",
             "total_vehicles", "weighted_score", "signal_phase",
@@ -1824,12 +1970,26 @@ class TrafficGUI(ctk.CTk):
             return
         if det.siap:
             if det.error:
+                if det.godot:
+                    self.godot_meta = {}
+                    self.lbl_stream.configure(text="YOLO gagal · " + det.error[:95], text_color="#ffad92")
+                    for l in self.lajur_berkamera:
+                        self.kumpulan_panel[l].set_jumlah({})
+                        self.lbl_counts[l].configure(text="—")
+                        self.label_kamera[l].configure(text="Deteksi berhenti", image=None)
+                    return
                 for l in self.lajur_berkamera:
                     self.label_kamera[l].configure(text=self._teks_kamera(l, "Gagal memuat deteksi\n(input manual)"))
                     self.kumpulan_panel[l].kunci(False)
                 print("[!] Detektor gagal:", det.error)
                 return
-            jumlah, frames, confidence_visual, kelas_visual = det.ambil()
+            previous = self.godot_meta
+            jumlah, frames, confidence_visual, kelas_visual, self.godot_meta = det.ambil(include_meta=True)
+            if det.godot:
+                if self.godot_meta and previous == self.godot_meta:
+                    self._camera_poll_after_id = self.after(120, self.poll_kamera)
+                    return
+                self._status_godot(jumlah)
             self.confidence_visual_darurat.update(confidence_visual)
             if not hasattr(self, "kelas_visual_darurat"):
                 self.kelas_visual_darurat = {l: "" for l in DAFTAR_LAJUR}
@@ -1838,7 +1998,16 @@ class TrafficGUI(ctk.CTk):
                 panel = self.kumpulan_panel[l]
                 with det.lock:
                     source_pending = l in det.source_pending
-                if l not in det.caps and not source_pending:
+                if det.godot and frames[l] is None:
+                    if l not in self._lajur_gagal:
+                        self._lajur_gagal.add(l)
+                        self.label_kamera[l].configure(text=self._teks_kamera(l, "Menunggu ARGUS / Godot"))
+                        blank = Image.new("RGB", self.gambar_kamera[l].cget("size"), (28, 28, 28))
+                        self.gambar_kamera[l].configure(light_image=blank, dark_image=blank)
+                        panel.set_jumlah({})
+                        self.jumlah_terakhir.pop(l, None)
+                    continue
+                if not det.godot and l not in det.caps and not source_pending:
                     if l not in self._lajur_gagal:
                         self._lajur_gagal.add(l)
                         self.label_kamera[l].configure(text=self._teks_kamera(l, "Kamera tidak terbuka\n(input manual)"))
@@ -1846,8 +2015,13 @@ class TrafficGUI(ctk.CTk):
                     continue
                 frame = frames[l]
                 if frame is not None:
-                    rgb = cv2.cvtColor(cv2.resize(frame, UKURAN_TAMPIL), cv2.COLOR_BGR2RGB)
-                    pil = Image.fromarray(rgb)
+                    if det.godot:
+                        self._lajur_gagal.discard(l)
+                        pil = ImageOps.pad(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)),
+                                           self.gambar_kamera[l].cget("size"), color=(18, 23, 30))
+                    else:
+                        rgb = cv2.cvtColor(cv2.resize(frame, UKURAN_TAMPIL), cv2.COLOR_BGR2RGB)
+                        pil = Image.fromarray(rgb)
                     # Perbarui bitmap CTkImage permanen; jangan membuat image Tcl
                     # baru setiap 120 ms. Referensi image tetap hidup sepanjang widget.
                     image_widget = self.gambar_kamera.get(l)
@@ -1911,6 +2085,11 @@ class TrafficGUI(ctk.CTk):
         }
         # Simpan satu snapshot PCU untuk seluruh siklus yang akan berjalan.
         self.skor_pcu_siklus = dict(bobot)
+        return self.alokasi_dari_bobot(bobot)
+
+    @staticmethod
+    def alokasi_dari_bobot(bobot):
+        """Perhitungan yang sama untuk GUI dan rencana siklus Godot."""
         durasi = {lajur: float(FASE_HIJAU_MIN) for lajur in DAFTAR_LAJUR}
         sisa = float(TOTAL_ALOKASI_HIJAU - FASE_HIJAU_MIN * len(DAFTAR_LAJUR))
         aktif = set(DAFTAR_LAJUR)

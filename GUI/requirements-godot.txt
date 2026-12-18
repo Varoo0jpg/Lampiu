@@ -1,0 +1,8 @@
+# Mode CCTV Godot khusus video. Python 3.11, Windows.
+torch==2.8.0
+torchvision==0.23.0
+ultralytics==8.4.246
+numpy==1.26.4
+opencv-python==4.11.0.86
+customtkinter==6.0.0
+Pillow==13.0.0

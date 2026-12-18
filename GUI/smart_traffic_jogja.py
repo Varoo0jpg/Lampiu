@@ -100,8 +100,8 @@ class PemilihSumber(tk.Tk):
     def __init__(self, cameras):
         super().__init__()
         self.title("Lampiu — Pemilihan Sumber Video")
-        self.geometry("940x560")
-        self.minsize(780, 500)
+        self.geometry("940x600")
+        self.minsize(780, 550)
         self.configure(bg="#171d26")
 
         self.cameras = cameras
@@ -240,12 +240,23 @@ class PemilihSumber(tk.Tk):
 
         ttk.Button(
             container,
+            text="ARGUS • Empat CCTV Godot",
+            style="Lampiu.TButton",
+            command=self.mulai_godot,
+        ).pack(fill="x", pady=(0, 6))
+
+        ttk.Button(
+            container,
             text="Jalankan Smart Traffic Lampiu",
             style="Start.TButton",
             command=self.mulai_aplikasi,
         ).pack(fill="x")
 
         self.protocol("WM_DELETE_WINDOW", self.batal)
+
+    def mulai_godot(self):
+        self.selected_sources = base_gui.godot_camera.sources()
+        self.destroy()
 
     def pilih_video_lokal(self, lane):
         path = filedialog.askopenfilename(
@@ -299,6 +310,11 @@ class PemilihSumber(tk.Tk):
 
 
 def main():
+    if "--godot" in sys.argv:
+        base_gui.SUMBER_KAMERA = base_gui.godot_camera.sources()
+        base_gui.TrafficGUI().mainloop()
+        return
+
     camera_error = None
     try:
         cameras = muat_daftar_cctv()
